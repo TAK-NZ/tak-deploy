@@ -2,18 +2,23 @@
 set -e
 
 # Configuration Variables
-STACK_NAME="Akl"
-ENV_TYPE="dev-test"
-R53_ZONE_NAME=""
-ADMIN_USER_EMAIL=""
-PROJECT="TAK on AWS"
-REGION="ap-southeast-6"
-BRANDING="generic"
-LDAP_BASE_DN="dc=ldap,dc=tak"
-LETS_ENCRYPT_MODE="production"
-DEPLOY_TAKTEAMMANAGER=false
-DEPLOY_CLOUDTAK=true
-
+# Each can be overridden with an environment variable of the same name with a TAK_DEPLOY_ prefix,
+# for example TAK_DEPLOY_STACK_NAME=Fresh1 ./deployAllLayers --r53ZoneName fresh1.dev.tak.nz
+STACK_NAME="${TAK_DEPLOY_STACK_NAME:-Akl}"
+ENV_TYPE="${TAK_DEPLOY_ENV_TYPE:-dev-test}"
+R53_ZONE_NAME="${TAK_DEPLOY_R53_ZONE_NAME:-}"
+ADMIN_USER_EMAIL="${TAK_DEPLOY_ADMIN_USER_EMAIL:-}"
+PROJECT="${TAK_DEPLOY_PROJECT:-TAK on AWS}"
+REGION="${TAK_DEPLOY_REGION:-ap-southeast-6}"
+BRANDING="${TAK_DEPLOY_BRANDING:-generic}"
+LDAP_BASE_DN="${TAK_DEPLOY_LDAP_BASE_DN:-dc=ldap,dc=tak}"
+LETS_ENCRYPT_MODE="${TAK_DEPLOY_LETS_ENCRYPT_MODE:-production}"
+DEPLOY_TAKTEAMMANAGER="${TAK_DEPLOY_DEPLOY_TAKTEAMMANAGER:-false}"
+DEPLOY_CLOUDTAK="${TAK_DEPLOY_DEPLOY_CLOUDTAK:-true}"
+# Extra context arguments for the TakInfra stack, for example
+# TAK_DEPLOY_TAK_INFRA_CONTEXT="--context clusterEnabled=true --context clusterK8sApi=true --context desiredCount=2"
+# They are passed to both the deploy and the destroy of TakInfra.
+TAK_INFRA_CONTEXT="${TAK_DEPLOY_TAK_INFRA_CONTEXT:-}"
 # Repository URLs
 BASE_INFRA_REPO="https://github.com/TAK-NZ/base-infra"
 AUTH_INFRA_REPO="https://github.com/TAK-NZ/auth-infra"
@@ -21,7 +26,14 @@ TAK_INFRA_REPO="https://github.com/TAK-NZ/tak-infra"
 CLOUDTAK_REPO="https://github.com/TAK-NZ/CloudTAK"
 TEAM_MANAGER_REPO="https://github.com/TAK-NZ/TAKTeamManager"
 MEDIA_INFRA_REPO="https://github.com/TAK-NZ/media-infra"
-
+# What to deploy from each repository: a branch, a tag, a commit, or a pull request (pull/<number>/head).
+# The default is the main branch.
+BASE_INFRA_REF="${TAK_DEPLOY_BASE_INFRA_REF:-main}"
+AUTH_INFRA_REF="${TAK_DEPLOY_AUTH_INFRA_REF:-main}"
+TAK_INFRA_REF="${TAK_DEPLOY_TAK_INFRA_REF:-main}"
+CLOUDTAK_REF="${TAK_DEPLOY_CLOUDTAK_REF:-main}"
+TEAM_MANAGER_REF="${TAK_DEPLOY_TEAM_MANAGER_REF:-main}"
+MEDIA_INFRA_REF="${TAK_DEPLOY_MEDIA_INFRA_REF:-main}"
 # Store initial directory
 INITIAL_DIR=$(pwd)
 
@@ -41,7 +53,13 @@ show_help() {
     echo "  --r53ZoneName NAME  Override the Route53 zone name (e.g., demo.tak.nz)"
     echo "  --no-rollback       Disable rollback on deployment failure"
     echo ""
-    echo "CONFIGURATION VARIABLES (edit at top of script):"
+    echo "OVERRIDES (environment variables, see README):"
+    echo "  TAK_DEPLOY_<VARIABLE>             Set any configuration variable below, e.g. TAK_DEPLOY_STACK_NAME"
+    echo "  TAK_DEPLOY_<REPO>_REF             Branch, tag, commit or pull/<number>/head to deploy from a repository"
+    echo "                                    (BASE_INFRA, AUTH_INFRA, TAK_INFRA, CLOUDTAK, TEAM_MANAGER, MEDIA_INFRA)"
+    echo "  TAK_DEPLOY_TAK_INFRA_CONTEXT      Extra CDK context arguments for the TakInfra deploy and destroy"
+    echo ""
+    echo "CONFIGURATION VARIABLES (edit at top of script or override as above):"
     echo "  STACK_NAME          Stack identifier (default: \"Akl\")"
     echo "  ENV_TYPE            Environment type: \"dev-test\" or \"prod\" (default: \"dev-test\")"
     echo "  R53_ZONE_NAME       Route53 hosted zone name (required for deployment)"
@@ -60,7 +78,7 @@ show_help() {
     echo "  - AWS CLI configured with appropriate credentials"
     echo "  - Docker installed and running"
     echo "  - Node.js and npm installed"
-    echo "  - takserver-docker-${REQUIRED_VERSION}.zip file in current directory"
+    echo "  - takserver-docker-${REQUIRED_VERSION}.zip (takserver-docker-hardened-${REQUIRED_VERSION}.zip for 5.9 and later) file in current directory"
     echo ""
     echo "OPTIONAL FILES (uploaded to S3 if present):"
     echo "  - authentik-config.env"
@@ -139,10 +157,10 @@ if [ "$DESTROY_MODE" = false ]; then
     fi
     
     # Check for mandatory files
-    if ! ls takserver-docker-*.zip 1> /dev/null 2>&1; then
+    if ! compgen -G "takserver-docker-*.zip" > /dev/null && ! compgen -G "takserver-docker-hardened-*.zip" > /dev/null; then
         # Fetch required version for error message
         REQUIRED_VERSION=$(curl -s https://raw.githubusercontent.com/TAK-NZ/tak-infra/main/cdk.json | grep '"version":' | head -1 | cut -d'"' -f4 2>/dev/null || echo "<version>")
-        echo "Error: takserver-docker-${REQUIRED_VERSION}.zip file not found"
+        echo "Error: takserver-docker-${REQUIRED_VERSION}.zip (or takserver-docker-hardened-${REQUIRED_VERSION}.zip) file not found"
         exit 1
     fi
     
@@ -160,52 +178,69 @@ if [ "$DESTROY_MODE" = false ]; then
     fi
 fi
 
-# Function to clone or update repository
+# Function to clone or update a repository and check out a ref (branch, tag, commit or pull/<number>/head)
 update_repo() {
     local repo_url=$1
+    local ref=${2:-main}
     local repo_name=$(basename "$repo_url" .git)
-    
     if [ -d "$repo_name" ]; then
         echo "Updating $repo_name..."
-        cd "$repo_name"
-        git fetch origin
-        git reset --hard origin/main
-        cd ..
     else
         echo "Cloning $repo_name..."
         git clone "$repo_url"
     fi
+    cd "$repo_name"
+    git fetch --tags origin
+    if [[ "$ref" == pull/*/head ]]; then
+        git fetch origin "$ref"
+        git checkout -f --detach FETCH_HEAD
+    elif git rev-parse --verify -q "origin/$ref^{commit}" > /dev/null; then
+        git checkout -f --detach "origin/$ref"
+    else
+        git checkout -f --detach "$ref"
+    fi
+    echo "$repo_name is at $ref ($(git rev-parse --short HEAD))"
+    cd ..
 }
-
 # Update repositories
-update_repo "$BASE_INFRA_REPO"
-update_repo "$AUTH_INFRA_REPO"
-update_repo "$TAK_INFRA_REPO"
+update_repo "$BASE_INFRA_REPO" "$BASE_INFRA_REF"
+update_repo "$AUTH_INFRA_REPO" "$AUTH_INFRA_REF"
+update_repo "$TAK_INFRA_REPO" "$TAK_INFRA_REF"
 # Update TAK Team Manager repository if needed
 if [ "$DEPLOY_TAKTEAMMANAGER" = true ]; then
-    update_repo "$TEAM_MANAGER_REPO"
+    update_repo "$TEAM_MANAGER_REPO" "$TEAM_MANAGER_REF"
 fi
 
 # Update CloudTAK and MediaInfra repositories if needed
 if [ "$DEPLOY_CLOUDTAK" = true ]; then
-    update_repo "$CLOUDTAK_REPO"
-    update_repo "$MEDIA_INFRA_REPO"
+    update_repo "$CLOUDTAK_REPO" "$CLOUDTAK_REF"
+    update_repo "$MEDIA_INFRA_REPO" "$MEDIA_INFRA_REF"
 fi
 
 # Validate TAK server version (skip for destroy mode)
 if [ "$DESTROY_MODE" = false ]; then
     echo "Validating TAK server version..."
     REQUIRED_VERSION=$(grep -A 20 '"takserver"' tak-infra/cdk.json | grep '"version"' | head -1 | cut -d'"' -f4)
-    LOCAL_ZIP=$(ls takserver-docker-*.zip 2>/dev/null | head -1)
-    LOCAL_VERSION=$(echo "$LOCAL_ZIP" | sed 's/takserver-docker-\(.*\)\.zip/\1/')
-    
-    if [ "$LOCAL_VERSION" != "$REQUIRED_VERSION" ]; then
+    # TAK Server 5.9 and later ship as takserver-docker-hardened-<version>.zip, earlier versions as
+    # takserver-docker-<version>.zip. Exactly one of the two must exist for the version that TakInfra requires.
+    LOCAL_ZIP=""
+    for candidate in "takserver-docker-$REQUIRED_VERSION.zip" "takserver-docker-hardened-$REQUIRED_VERSION.zip"; do
+        if [ -f "$candidate" ]; then
+            if [ -n "$LOCAL_ZIP" ]; then
+                echo "Error: both $LOCAL_ZIP and $candidate exist; remove one"
+                exit 1
+            fi
+            LOCAL_ZIP="$candidate"
+        fi
+    done
+    if [ -z "$LOCAL_ZIP" ]; then
         echo "Error: TAK server version mismatch"
         echo "  Required: $REQUIRED_VERSION (from tak-infra/cdk.json)"
-        echo "  Found:    $LOCAL_VERSION (from $LOCAL_ZIP)"
-        echo "  Please download takserver-docker-$REQUIRED_VERSION.zip"
+        echo "  Found:    $(ls takserver-docker-*.zip 2>/dev/null | tr '\n' ' ')"
+        echo "  Please download takserver-docker-$REQUIRED_VERSION.zip (takserver-docker-hardened-$REQUIRED_VERSION.zip for 5.9 and later)"
         exit 1
     fi
+    LOCAL_VERSION="$REQUIRED_VERSION"
     echo "✓ TAK server version $LOCAL_VERSION matches requirement"
 fi
 
@@ -247,7 +282,7 @@ if [ "$DESTROY_MODE" = true ]; then
     cd tak-infra
     npm install
     export CDK_DEFAULT_REGION="$REGION"
-    npm run cdk destroy -- --context envType="$ENV_TYPE" --context stackName="$STACK_NAME" --force
+    npm run cdk destroy -- --context envType="$ENV_TYPE" --context stackName="$STACK_NAME" $TAK_INFRA_CONTEXT --force
     cd ..
     
     # Destroy AuthInfra
@@ -348,7 +383,7 @@ else
     echo "Deploying TakInfra..."
     cd tak-infra
     # Copy TAK server zip file to tak-infra directory
-    cp "$INITIAL_DIR/takserver-docker-$REQUIRED_VERSION.zip" .
+    cp "$INITIAL_DIR/$LOCAL_ZIP" .
     npm install
     export CDK_DEFAULT_REGION="$REGION"    
     npm run cdk deploy -- \
@@ -361,6 +396,7 @@ else
         --context tak-component="TakInfra" \
         --context tak-region="$REGION" \
         --context useS3TAKServerConfigFile=true \
+        $TAK_INFRA_CONTEXT \
         --require-approval never $NO_ROLLBACK
     cd ..
     
