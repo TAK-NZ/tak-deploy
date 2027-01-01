@@ -75,4 +75,4 @@ Use the same variables for `--destroy`, so that it finds the same stacks.
 ## License
 
 TAK.NZ is distributed under [AGPL-3.0-only](LICENSE)\
-Copyright (C) 2025-2026 - Christian Elsen, Team Awareness Kit New Zealand (TAK.NZ)
+Copyright (C) 2025-2027 - Christian Elsen, Team Awareness Kit New Zealand (TAK.NZ)
